@@ -1,0 +1,25 @@
+# Virtual environment (visible in your root folder)
+.venv/
+venv/
+env/
+
+# Python cache & compiled files (visible in green-wave-backend)
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Environment variables & secrets (e.g., MQTT broker credentials, API keys)
+.env
+.env.*
+
+# IDE / Editor settings (VS Code)
+.vscode/
+
+# OS generated files
+.DS_Store
+Thumbs.db
+
+# Logs & local databases (if generated later)
+*.log
+*.sqlite3
+*.db
