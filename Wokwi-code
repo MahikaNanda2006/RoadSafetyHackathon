@@ -1,0 +1,315 @@
+sketch-ino
+
+RoadSafetyHackathon
+Docs
+
+#include <WiFi.h>
+#include <PubSubClient.h>
+#include <ArduinoJson.h>
+
+// Wi-Fi & MQTT Config (Matches Python mqtt_bridge.py)
+const char* ssid = "Wokwi-GUEST";
+const char* password = "";
+const char* mqtt_server = "broker.hivemq.com";
+const char* cmd_topic = "greenwave/navimumbai/v1/junction/JNC-01/command";
+const char* acoustic_pub_topic = "greenwave/navimumbai/v1/junction/JNC-01/acoustic_event";
+
+// GPIO Pins
+const int NS_RED = 25, NS_YEL = 26, NS_GRN = 27;
+const int EW_RED = 14, EW_YEL = 12, EW_GRN = 13;
+const int VMS_LED = 18;
+const int SIREN_BTN = 4;
+
+WiFiClient espClient;
+PubSubClient client(espClient);
+
+String currentMode = "NORMAL"; // NORMAL, FLUSH, RECOVERY
+int perpBonusSec = 0;
+unsigned long lastCycleMillis = 0;
+int cyclePhase = 0; // 0: NS Green, 1: NS Yellow, 2: EW Green, 3: EW Yellow
+unsigned long lastBtnPress = 0;
+
+void setLights(bool nsR, bool nsY, bool nsG, bool ewR, bool ewY, bool ewG) {
+  digitalWrite(NS_RED, nsR); digitalWrite(NS_YEL, nsY); digitalWrite(NS_GRN, nsG);
+  digitalWrite(EW_RED, ewR); digitalWrite(EW_YEL, ewY); digitalWrite(EW_GRN, ewG);
+}
+
+void mqttCallback(char* topic, byte* payload, unsigned int length) {
+  StaticJsonDocument<256> doc;
+  DeserializationError err = deserializeJson(doc, payload, length);
+  if (err) {
+    Serial.print("JSON parse failed: ");
+    Serial.println(err.c_str());
+    return;
+  }
+
+  currentMode = doc["mode"].as<String>();
+  perpBonusSec = doc["perpendicular_bonus_sec"] | 0;
+  int flushDur = doc["flush_duration_sec"] | 0;
+
+  Serial.println("\n==========================================");
+  Serial.print("[MQTT CMD RECEIVED] Mode: ");
+  Serial.println(currentMode);
+
+  if (currentMode == "FLUSH") {
+    Serial.print(">>> GREEN WAVE ACTIVE! Flushing NS Corridor for ");
+    Serial.print(flushDur);
+    Serial.println("s <<<");
+    // Immediately hold NS Green, EW Red, and turn ON VMS Alert LED
+    setLights(false, false, true, true, false, false);
+    digitalWrite(VMS_LED, HIGH);
+  } 
+  else if (currentMode == "RECOVERY") {
+    Serial.print(">>> CORRIDOR RECOVERY! Cross-traffic EW gets +");
+    Serial.print(perpBonusSec);
+    Serial.println("s bonus green <<<");
+    digitalWrite(VMS_LED, LOW);
+    cyclePhase = 2; // Immediately give EW cross-traffic green first
+    lastCycleMillis = millis();
+  } 
+  else {
+    Serial.println(">>> NORMAL ATCS SCHEDULE RESTORED <<<");
+    digitalWrite(VMS_LED, LOW);
+    cyclePhase = 0;
+    lastCycleMillis = millis();
+  }
+  Serial.println("==========================================\n");
+}
+
+void reconnectMQTT() {
+  while (!client.connected()) {
+    Serial.print("Connecting to HiveMQ MQTT...");
+    String clientId = "ESP32-JNC01-" + String(random(0xffff), HEX);
+    if (client.connect(clientId.c_str())) {
+      Serial.println("CONNECTED!");
+      client.subscribe(cmd_topic);
+      Serial.print("Subscribed to: ");
+      Serial.println(cmd_topic);
+    } else {
+      Serial.print("failed, rc=");
+      Serial.print(client.state());
+      delay(2000);
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(NS_RED, OUTPUT); pinMode(NS_YEL, OUTPUT); pinMode(NS_GRN, OUTPUT);
+  pinMode(EW_RED, OUTPUT); pinMode(EW_YEL, OUTPUT); pinMode(EW_GRN, OUTPUT);
+  pinMode(VMS_LED, OUTPUT);
+  pinMode(SIREN_BTN, INPUT_PULLUP);
+
+  WiFi.begin(ssid, password);
+  Serial.print("Connecting to Wokwi WiFi");
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(300);
+    Serial.print(".");
+  }
+  Serial.println(" OK!");
+
+  client.setServer(mqtt_server, 1883);
+  client.setCallback(mqttCallback);
+}
+
+void loop() {
+  if (!client.connected()) {
+    reconnectMQTT();
+  }
+  client.loop();
+
+  // Check Simulated Acoustic Siren Button (Edge Node trigger)
+  if (digitalRead(SIREN_BTN) == LOW && (millis() - lastBtnPress > 3000)) {
+    lastBtnPress = millis();
+    Serial.println("[EDGE ACOUSTIC NODE] Doppler Siren Detected! Publishing trigger...");
+    client.publish(acoustic_pub_topic, "{\"node_id\":\"AC-01\",\"junction_id\":\"JNC-01\",\"approach_vector\":\"NORTH\",\"doppler_approaching\":true,\"confidence\":0.94,\"queue_density_vehicles\":45}");
+  }
+
+  // If in FLUSH mode, keep NS locked Green & blink VMS LED
+  if (currentMode == "FLUSH") {
+    setLights(false, false, true, true, false, false);
+    digitalWrite(VMS_LED, (millis() / 300) % 2); // Rapid alert strobe
+    return;
+  }
+
+  // Normal & Recovery Cycle State Machine
+  unsigned long now = millis();
+  unsigned long nsGreenTime = 5000;
+  unsigned long ewGreenTime = (currentMode == "RECOVERY") ? 9000 : 5000; // Extended EW green in Recovery!
+  unsigned long yellowTime = 1500;
+
+  if (cyclePhase == 0) {
+    setLights(false, false, true, true, false, false); // NS Green, EW Red
+    if (now - lastCycleMillis >= nsGreenTime) { cyclePhase = 1; lastCycleMillis = now; }
+  } else if (cyclePhase == 1) {
+    setLights(false, true, false, true, false, false); // NS Yellow, EW Red
+    if (now - lastCycleMillis >= yellowTime) { cyclePhase = 2; lastCycleMillis = now; }
+  } else if (cyclePhase == 2) {
+    setLights(true, false, false, false, false, true); // NS Red, EW Green
+    if (now - lastCycleMillis >= ewGreenTime) { cyclePhase = 3; lastCycleMillis = now; }
+  } else if (cyclePhase == 3) {
+    setLights(true, false, false, false, true, false); // NS Red, EW Yellow
+    if (now - lastCycleMillis >= yellowTime) { cyclePhase = 0; lastCycleMillis = now; }
+  }
+}
+Simulation
+Loading
+esp32-devkit-c-v4
+NS_RED
+NS_YEL
+NS_GRN
+EW_RED
+EW_YEL
+EW_GRN
+VMS_ALERT
+
+SIREN_TRIG
+
+
+diagram.json
+{
+  "version": 1,
+  "author": "Green Wave Hackathon Team",
+  "editor": "wokwi",
+  "parts": [
+    { "type": "board-esp32-devkit-c-v4", "id": "esp", "top": 0, "left": 0, "attrs": {} },
+    {
+      "type": "wokwi-led",
+      "id": "led_ns_r",
+      "top": 15.6,
+      "left": -351.4,
+      "attrs": { "color": "red", "label": "NS_RED" }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led_ns_y",
+      "top": 15.6,
+      "left": -293.8,
+      "attrs": { "color": "yellow", "label": "NS_YEL" }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led_ns_g",
+      "top": 15.6,
+      "left": -236.2,
+      "attrs": { "color": "green", "label": "NS_GRN" }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led_ew_r",
+      "top": 120,
+      "left": -140,
+      "attrs": { "color": "red", "label": "EW_RED" }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led_ew_y",
+      "top": 120,
+      "left": -100,
+      "attrs": { "color": "yellow", "label": "EW_YEL" }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led_ew_g",
+      "top": 120,
+      "left": -60,
+      "attrs": { "color": "green", "label": "EW_GRN" }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led_vms",
+      "top": -110,
+      "left": 140,
+      "attrs": { "color": "blue", "label": "VMS_ALERT" }
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btn_siren",
+      "top": 121.4,
+      "left": 144,
+      "attrs": { "color": "green", "label": "SIREN_TRIG" }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r1",
+      "top": -45,
+      "left": -140,
+      "rotate": 90,
+      "attrs": { "value": "220" }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r2",
+      "top": -45,
+      "left": -100,
+      "rotate": 90,
+      "attrs": { "value": "220" }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r3",
+      "top": -45,
+      "left": -60,
+      "rotate": 90,
+      "attrs": { "value": "220" }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r4",
+      "top": 60,
+      "left": -140,
+      "rotate": 90,
+      "attrs": { "value": "220" }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r5",
+      "top": 60,
+      "left": -100,
+      "rotate": 90,
+      "attrs": { "value": "220" }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r6",
+      "top": 60,
+      "left": -60,
+      "rotate": 90,
+      "attrs": { "value": "220" }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r7",
+      "top": -45,
+      "left": 140,
+      "rotate": 90,
+      "attrs": { "value": "220" }
+    }
+  ],
+  "connections": [
+    [ "esp:25", "r1:2", "red", [ "h-20" ] ],
+    [ "r1:1", "led_ns_r:A", "red", [] ],
+    [ "led_ns_r:C", "esp:GND.1", "black", [ "v0" ] ],
+    [ "esp:26", "r2:2", "yellow", [ "h-25" ] ],
+    [ "r2:1", "led_ns_y:A", "yellow", [] ],
+    [ "led_ns_y:C", "esp:GND.1", "black", [] ],
+    [ "esp:27", "r3:2", "green", [ "h-30" ] ],
+    [ "r3:1", "led_ns_g:A", "green", [] ],
+    [ "led_ns_g:C", "esp:GND.1", "black", [] ],
+    [ "esp:14", "r4:2", "red", [ "h-20" ] ],
+    [ "r4:1", "led_ew_r:A", "red", [] ],
+    [ "led_ew_r:C", "esp:GND.1", "black", [] ],
+    [ "esp:12", "r5:2", "yellow", [ "h-25" ] ],
+    [ "r5:1", "led_ew_y:A", "yellow", [] ],
+    [ "led_ew_y:C", "esp:GND.1", "black", [] ],
+    [ "esp:13", "r6:2", "green", [ "h-30" ] ],
+    [ "r6:1", "led_ew_g:A", "green", [] ],
+    [ "led_ew_g:C", "esp:GND.1", "black", [] ],
+    [ "esp:18", "r7:2", "blue", [ "h20" ] ],
+    [ "r7:1", "led_vms:A", "blue", [] ],
+    [ "led_vms:C", "esp:GND.2", "black", [] ],
+    [ "esp:4", "btn_siren:1.l", "green", [ "h20" ] ],
+    [ "btn_siren:2.l", "esp:GND.2", "black", [] ]
+  ],
+  "dependencies": {}
+}
